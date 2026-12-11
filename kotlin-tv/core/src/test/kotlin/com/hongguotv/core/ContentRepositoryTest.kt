@@ -1335,7 +1335,7 @@ class ContentRepositoryTest {
                                     .put(
                                         JSONObject()
                                             .put("series_id", id)
-                                            .put("title", "测试剧集")
+                                            .put("title", "修仙测试剧集")
                                             .put("episode_cnt", 8)
                                     ),
                             )
