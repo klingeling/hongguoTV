@@ -1348,10 +1348,8 @@ class ContentRepositoryTest {
         val repo = repository { request ->
             requests++
             assertNotNull(request.header("x-gorgon"))
-            assertEquals(
-                VendorConstants.device["device_id"],
-                request.url.queryParameter("device_id"),
-            )
+            // App 搜索改用匿名注册身份，避免未注册设备被上游静默丢弃。
+            assertEquals("333", request.url.queryParameter("device_id"))
             assertEquals("19", request.url.queryParameter("tab_type"))
             assertEquals(if (requests == 1) "0" else "20", request.url.queryParameter("offset"))
             assertEquals("修仙", request.url.queryParameter("query"))

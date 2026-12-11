@@ -209,9 +209,16 @@ constructor(
         val passback: String,
         val offset: Int?,
         val updatedAt: Long,
+        val hasMore: Boolean,
+        val identity: PlaybackDeviceSession.Profile,
     )
 
     private val searchCursors = linkedMapOf<Triple<ContentType, String, Int>, SearchCursor>()
+    // 官网被拦截后记住关键词；同一轮搜索不再重复撞被拒绝的入口。
+    private val appSearchRoutes = linkedSetOf<Pair<ContentType?, String>>()
+    private var searchSigner: Pair<PlaybackDeviceSession.Profile, Signer>? = null
+    // 搜索只使用匿名注册身份，不能借用账号客户端的 Cookie 罐。
+    private val searchHttp by lazy { http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build() }
 
     private data class UpcomingPlaybackModel(val entry: JSONObject, val savedAt: Long)
 
@@ -540,7 +547,7 @@ constructor(
         } catch (e: Exception) {
             if (e is SearchSessionExpiredException) throw e
             /* Website fallback for short dramas only. */ }
-        return searchAll(keyword, page)
+        return searchAll(keyword, page, type)
     }
 
     /** Anonymous first-party website suggestions; pinyin matching is provided by the server. */
@@ -566,9 +573,50 @@ constructor(
             .take(8)
     }
 
-    /** The public website now loads cross-category results through its JSON endpoint. */
-    fun searchAll(keyword: String, page: Int = 1): CatalogPage {
+    /**
+     * 官网入口可用时保持原有跨类型结果；被 CDN 拒绝（403/444）后改用匿名 App 搜索会话。
+     * 同一关键词一旦切到 App 路由，就在本轮分页中不再重试被拦截的官网入口。
+     */
+    fun searchAll(keyword: String, page: Int = 1, type: ContentType? = null): CatalogPage {
         require(keyword.isNotBlank() && keyword.length <= 80 && page in 1..100)
+        return RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(45)) {
+            RequestScope.ensureActive()
+            val route = type to keyword
+            if (synchronized(appSearchRoutes) { route in appSearchRoutes }) {
+                appSearchAll(keyword, page, type)
+            } else {
+                try {
+                    websiteSearch(keyword, page)
+                } catch (error: ContentHttpException) {
+                    // 403/444 都是入口级拒绝；重试官网只会浪费预算，必须换 App 身份链路。
+                    if (error.statusCode != 403 && error.statusCode != 444) throw error
+                    RequestScope.ensureActive()
+                    synchronized(appSearchRoutes) {
+                        appSearchRoutes.add(route)
+                        while (appSearchRoutes.size > 100)
+                            appSearchRoutes.remove(appSearchRoutes.first())
+                    }
+                    // 官网页码无法换算成 App 游标：中途被拦截时要求用户从第 1 页重新搜索。
+                    if (page > 1) throw SearchSessionExpiredException()
+                    appSearchAll(keyword, page, type)
+                }
+            }
+        }
+    }
+
+    private fun appSearchAll(keyword: String, page: Int, type: ContentType?): CatalogPage {
+        val results =
+            (type?.let { listOf(it) } ?: ContentType.entries).map { type ->
+                RequestScope.ensureActive()
+                appSearch(keyword, page, type)
+            }
+        return CatalogPage(
+            SearchPayload.prioritize(results.flatMap { it.items }.distinctBy { it.id }, keyword),
+            results.any { it.hasMore },
+        )
+    }
+
+    private fun websiteSearch(keyword: String, page: Int): CatalogPage {
         val raw =
             text(
                 "$site/api/search/result?query=${Signer.encode(keyword)}&page=$page",
@@ -594,99 +642,91 @@ constructor(
     }
 
     private fun appSearch(keyword: String, page: Int, type: ContentType): CatalogPage {
-        val values = VendorConstants.device.toMutableMap()
-        for (k in
+        RequestScope.ensureActive()
+        val identity = playbackSession.profile(searchHttp)
+        val values = identity.values.toMutableMap()
+        for (key in
             listOf(
                 "version_code",
                 "manifest_version_code",
                 "update_version_code",
                 "pv_player",
-            )) values[k] = "72232"
+            )) values[key] = "72232"
         values["version_name"] = "7.2.2.32"
+        // 搜索签名绑定注册身份的 7.2.2 形态，不能借用播放器版本的签名器。
+        val signer =
+            synchronized(searchCursors) {
+                searchSigner?.takeIf { it.first === identity }?.second
+                    ?: Signer(clock, values).also { searchSigner = identity to it }
+            }
+        val cursor =
+            synchronized(searchCursors) {
+                val now = clock()
+                searchCursors.entries.removeAll {
+                    now - it.value.updatedAt !in 0..300000 || it.value.identity !== identity ||
+                        (page == 1 && it.key.first == type && it.key.second == keyword)
+                }
+                searchCursors[Triple(type, keyword, page - 1)]
+            }
+        if (page > 1 && cursor == null) throw SearchSessionExpiredException()
+        if (cursor != null && !cursor.hasMore) {
+            rememberSearchCursor(type, keyword, page, cursor.copy(updatedAt = clock()))
+            return CatalogPage(emptyList(), false)
+        }
         values.putAll(
             linkedMapOf(
                 "query" to keyword,
                 "count" to "20",
-                "offset" to ((page - 1) * 20).toString(),
+                "offset" to (cursor?.offset ?: ((page - 1) * 20)).toString(),
                 "tab_type" to type.searchTab.toString(),
                 "bookshelf_search_plan" to "4",
                 "use_correct" to "true",
                 "user_is_login" to "0",
             )
         )
-        val cursor =
-            synchronized(searchCursors) {
-                val now = clock()
-                searchCursors.entries.removeAll {
-                    now - it.value.updatedAt > 300000 ||
-                        (page == 1 && it.key.first == type && it.key.second == keyword)
-                }
-                searchCursors[Triple(type, keyword, page - 1)]
-            }
-        if (type == ContentType.COMIC && page > 1 && cursor == null)
-            throw SearchSessionExpiredException()
         cursor?.let {
             if (it.searchId.isNotBlank()) values["search_id"] = it.searchId
             if (it.passback.isNotBlank()) values["passback"] = it.passback
-            it.offset
-                ?.takeIf { offset -> offset >= 0 }
-                ?.let { offset -> values["offset"] = offset.toString() }
         }
         val signed =
             signer.sign(
                 "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v",
                 values,
+                identity = values,
             )
-        val data = JSONObject(text(signed.url, signed))
-        if (data.optInt("code", -1) != 0) throw IOException("搜索接口暂不可用")
-        val tabs =
-            data.optJSONArray("search_tabs")
-                ?: data.optJSONObject("data")?.optJSONArray("search_tabs")
-                ?: throw IOException("搜索格式异常")
-        val tab =
-            tabs.objects().firstOrNull { it.optInt("tab_type") == type.searchTab }
-                ?: throw IOException("${type.label}搜索暂不可用")
-        val list = mutableListOf<Series>()
-        for (cell in (tab.optJSONArray("data") ?: JSONArray()).objects()) {
-            val cells = mutableListOf(cell)
-            runCatching { JSONObject(cell.str("lynx_data")).optJSONArray("cell_data")?.objects() }
-                .getOrNull()
-                ?.let { cells.addAll(it) }
-            for (row in cells) {
-                val video = row.optJSONArray("video_data")?.objects()?.firstOrNull() ?: continue
-                val id =
-                    video.str("series_id").ifEmpty {
-                        row.str("book_id").ifEmpty { row.str("search_result_id") }
-                    }
-                val title =
-                    row.optJSONObject("search_high_light")
-                        ?.optJSONObject("title")
-                        ?.str("text")
-                        .orEmpty()
-                        .ifEmpty { video.str("title").ifEmpty { row.str("cell_name") } }
-                val count = video.optInt("episode_cnt")
-                list +=
-                    Series(
-                        id,
-                        title,
-                        cleanUrl(video.str("cover").ifEmpty { video.str("cover_url") }),
-                        video.str("video_desc"),
-                        if (count > 0) "全 $count 集" else video.str("rec_text"),
-                        video.str("sub_title"),
-                    )
+        val request =
+            signedRequest(signed.url, signed).apply {
+                if (identity.cookie.isNotBlank()) header("Cookie", identity.cookie)
             }
-        }
+        val result =
+            SearchPayload.parse(fetchOnce(request, searchHttp, refreshTicket = false), type, keyword)
+        rememberSearchCursor(
+            type,
+            keyword,
+            page,
+            SearchCursor(
+                result.searchId,
+                result.passback,
+                result.nextOffset,
+                clock(),
+                result.hasMore,
+                identity,
+            ),
+        )
+        return CatalogPage(result.items, result.hasMore && page < 100)
+    }
+
+    private fun rememberSearchCursor(
+        type: ContentType,
+        keyword: String,
+        page: Int,
+        cursor: SearchCursor,
+    ) {
         synchronized(searchCursors) {
-            searchCursors[Triple(type, keyword, page)] =
-                SearchCursor(
-                    tab.str("search_id"),
-                    tab.str("passback"),
-                    tab.str("next_offset").toIntOrNull(),
-                    clock(),
-                )
+            RequestScope.ensureActive()
+            searchCursors[Triple(type, keyword, page)] = cursor
             while (searchCursors.size > 100) searchCursors.remove(searchCursors.keys.first())
         }
-        return CatalogPage(valid(list), tab.optBoolean("has_more", false) && page < 100)
     }
 
     private val relatedCache = linkedMapOf<String, List<RelatedWork>>()
